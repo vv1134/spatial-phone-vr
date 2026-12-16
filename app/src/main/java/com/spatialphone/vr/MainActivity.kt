@@ -210,9 +210,10 @@ class MainActivity : AppCompatActivity() {
         )
 
         // Subtle tiny exit button in VR Mode (never crosses the eye center line)
-        exitVrPill = makeBarChip("Exit VR (Vol-)", "#990F172A").apply {
+        exitVrPill = makeBarChip("Exit VR (Vol-)", "#990F172A") {
+            setVrMode(false)
+        }.apply {
             visibility = View.GONE
-            setOnClickListener { setVrMode(false) }
         }
         rootContainer.addView(
             exitVrPill,
