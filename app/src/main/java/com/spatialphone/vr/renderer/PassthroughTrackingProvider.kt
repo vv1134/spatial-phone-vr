@@ -96,7 +96,6 @@ class PassthroughTrackingProvider(
             put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
             position(0)
         }
-    private val transformedTexCoords = FloatArray(8)
     val cameraTexCoordsBuffer: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
@@ -119,13 +118,13 @@ class PassthroughTrackingProvider(
         resolveRearCameraOrientation()
         val availability = runCatching {
             ArCoreApk.getInstance().checkAvailability(activity)
-        }.getOrDefault(ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_COMPATIBLE)
+        }.getOrNull()
 
         if (availability == ArCoreApk.Availability.SUPPORTED_INSTALLED) {
             if (tryStartArCore()) return
         }
         startFallbackMode(
-            if (availability.isSupported) "Gyro 3DoF (Install AR Services for 6DoF)"
+            if (availability?.isSupported == true) "Gyro 3DoF (Install AR Services for 6DoF)"
             else "Gyro 3DoF + Camera2 Passthrough"
         )
     }
@@ -319,14 +318,13 @@ class PassthroughTrackingProvider(
                     val cam = frame.camera
                     if (frame.hasDisplayGeometryChanged() || !arCoreFrameAvailable) {
                         ndcQuad.position(0)
+                        cameraTexCoordsBuffer.position(0)
                         frame.transformCoordinates2d(
                             Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES,
                             ndcQuad,
                             Coordinates2d.TEXTURE_NORMALIZED,
-                            transformedTexCoords
+                            cameraTexCoordsBuffer
                         )
-                        cameraTexCoordsBuffer.position(0)
-                        cameraTexCoordsBuffer.put(transformedTexCoords)
                         cameraTexCoordsBuffer.position(0)
                         arCoreFrameAvailable = true
                     }
