@@ -3,6 +3,7 @@ package com.spatialphone.vr.spatial
 import android.graphics.SurfaceTexture
 import android.view.Surface
 import com.google.ar.core.Anchor
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class WindowKind {
@@ -24,20 +25,20 @@ class SpatialWindow(
     val packageName: String? = null,
     val activityName: String? = null,
     val initialUrl: String? = null,
-    var surfaceWidthPx: Int = 1280,
-    var surfaceHeightPx: Int = 720,
+    var surfaceWidthPx: Int = 1024,
+    var surfaceHeightPx: Int = 640,
     var widthMeters: Float = 1.6f,
     var heightMeters: Float = 0.9f,
     var curved: Boolean = false
 ) {
-    @Volatile var worldPosition: Vec3 = Vec3(0f, 0f, -1.8f)
+    @Volatile var worldPosition: Vec3 = Vec3(0f, 0f, -1.75f)
     @Volatile var worldOrientation: Quat = Quat.IDENTITY
     @Volatile var arAnchor: Anchor? = null
 
     @Volatile var oesTextureId: Int = 0
     @Volatile var surfaceTexture: SurfaceTexture? = null
     @Volatile var surface: Surface? = null
-    @Volatile var hasNewFrame: Boolean = false
+    val hasNewFrame = AtomicBoolean(false)
     @Volatile var virtualDisplayId: Int = -1
     @Volatile var isInitialized: Boolean = false
     @Volatile var isClosed: Boolean = false
@@ -78,8 +79,8 @@ enum class DockAction {
     TOGGLE_APPS,
     TOGGLE_KEYBOARD,
     TOGGLE_VR_MODE,
-    TOGGLE_HANDS,
-    CYCLE_DIM,
+    TOGGLE_TRANSPARENT,
+    TOGGLE_FOLLOW,
     RECENTER
 }
 

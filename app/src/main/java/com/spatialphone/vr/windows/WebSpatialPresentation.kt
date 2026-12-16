@@ -47,6 +47,7 @@ class WebSpatialPresentation(
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
 
         val ctx = context
         rootLayout = LinearLayout(ctx).apply {

@@ -46,9 +46,11 @@ class SpatialGlRenderer(
     private val onWindowSurfaceReady: (SpatialWindow) -> Unit
 ) : GLSurfaceView.Renderer {
 
-    @Volatile var stereoVrMode: Boolean = true
+    @Volatile var stereoVrMode: Boolean = false
+    @Volatile var transparentWindows: Boolean = false
+    @Volatile var followHeadMode: Boolean = false
     @Volatile var ipdMeters: Float = 0.064f
-    @Volatile var passthroughDimLevel: Float = 0.15f
+    @Volatile var passthroughDimLevel: Float = 0.0f
 
     private val windows = mutableListOf<SpatialWindow>()
     private val pendingInitQueue = ConcurrentLinkedQueue<SpatialWindow>()
@@ -65,12 +67,12 @@ class SpatialGlRenderer(
     val dockButtons = listOf(
         DockButtonSpec(DockAction.NEW_YOUTUBE, "YouTube", 0xFFEF4444.toInt()),
         DockButtonSpec(DockAction.NEW_BROWSER, "Browser", 0xFF38BDF8.toInt()),
-        DockButtonSpec(DockAction.TOGGLE_APPS, "All Apps", 0xFF8B5CF6.toInt()),
+        DockButtonSpec(DockAction.TOGGLE_APPS, "Apps", 0xFF8B5CF6.toInt()),
         DockButtonSpec(DockAction.TOGGLE_KEYBOARD, "Keys", 0xFF10B981.toInt()),
-        DockButtonSpec(DockAction.TOGGLE_VR_MODE, "VR / AR", 0xFFF59E0B.toInt()),
-        DockButtonSpec(DockAction.TOGGLE_HANDS, "Hands", 0xFF06B6D4.toInt()),
-        DockButtonSpec(DockAction.CYCLE_DIM, "Dim BG", 0xFF64748B.toInt()),
-        DockButtonSpec(DockAction.RECENTER, "Recenter", 0xFFEC4899.toInt())
+        DockButtonSpec(DockAction.TOGGLE_TRANSPARENT, "Glass", 0xFF06B6D4.toInt()),
+        DockButtonSpec(DockAction.TOGGLE_FOLLOW, "Room", 0xFF6366F1.toInt()),
+        DockButtonSpec(DockAction.TOGGLE_VR_MODE, "VR/Full", 0xFFF59E0B.toInt()),
+        DockButtonSpec(DockAction.RECENTER, "Center", 0xFFEC4899.toInt())
     )
 
     // Programs
@@ -101,7 +103,6 @@ class SpatialGlRenderer(
 
     // Cached GL textures for 2D UI labels
     private val buttonTextureCache = mutableMapOf<String, Int>()
-    private val handLineBuf = floatBuf(FloatArray(42 * 3))
 
     fun enqueueAddWindow(win: SpatialWindow) {
         pendingInitQueue.add(win)
@@ -160,13 +161,16 @@ class SpatialGlRenderer(
         // Pull latest frames from all window SurfaceTextures on the GL thread
         val snapshot = synchronized(windows) { windows.toList() }
         for (win in snapshot) {
-            if (win.hasNewFrame) {
-                win.hasNewFrame = false
+            if (win.hasNewFrame.compareAndSet(true, false)) {
                 runCatching {
                     win.surfaceTexture?.updateTexImage()
                     win.surfaceTexture?.getTransformMatrix(win.texTransformMatrix)
                 }
             }
+        }
+
+        if (followHeadMode) {
+            updateFollowPose(snapshot)
         }
 
         // Update raycasting & input using center view pose
@@ -231,27 +235,30 @@ class SpatialGlRenderer(
             drawSpatialWindow(win, viewProj)
         }
 
-        // 3. Floating Spatial Dock
-        drawSpatialDock(viewProj)
+        // 3. Floating Spatial Dock (always visible in VR Mode, or when multiple windows exist)
+        if (stereoVrMode) {
+            drawSpatialDock(viewProj)
+        }
 
-        // 4. Optional Hand Tracking Skeleton Overlay in camera space
-        drawHandSkeletonOverlay()
-
-        // 5. 3D Pointer Cursor Dot
-        drawCursorReticle(viewProj, viewMatrix, projMatrix)
+        // 4. 3D Pointer Cursor Dot (shown in VR mode, Mouse mode, or Hand Tracking mode)
+        if (stereoVrMode || inputController.activeSource != SpatialInputController.SourceMode.GAZE) {
+            drawCursorReticle(viewProj, viewMatrix, projMatrix)
+        }
     }
 
     private fun drawPassthroughBackground() {
         GLES20.glUseProgram(progPassthrough)
         val posLoc = GLES20.glGetAttribLocation(progPassthrough, "aPosition")
         val texLoc = GLES20.glGetAttribLocation(progPassthrough, "aTexCoord")
+        val texMatLoc = GLES20.glGetUniformLocation(progPassthrough, "uTexMatrix")
         val samplerLoc = GLES20.glGetUniformLocation(progPassthrough, "uTexture")
         val dimLoc = GLES20.glGetUniformLocation(progPassthrough, "uDimAlpha")
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, trackingProvider.cameraTextureId)
         GLES20.glUniform1i(samplerLoc, 0)
-        GLES20.glUniform1f(dimLoc, passthroughDimLevel)
+        GLES20.glUniformMatrix4fv(texMatLoc, 1, false, trackingProvider.cameraTexMatrix, 0)
+        GLES20.glUniform1f(dimLoc, if (transparentWindows) 0f else passthroughDimLevel)
 
         quadPosBuf.position(0)
         GLES20.glEnableVertexAttribArray(posLoc)
@@ -271,12 +278,12 @@ class SpatialGlRenderer(
         val model = orient.toMatrix4(pos)
         val isHovered = inputController.hoveredWindowId == win.id
 
-        // Subtle glowing backing frame behind content
-        val frameScale = FloatArray(16)
-        System.arraycopy(model, 0, frameScale, 0, 16)
-        Matrix.scaleM(frameScale, 0, win.widthMeters + 0.03f, win.heightMeters + 0.03f, 1f)
-        val frameMvp = Math3D.multiplyMat4(viewProj, frameScale)
-        if (!win.curved) {
+        // Backing glow frame (skipped in Transparent AR mode so real background stays crisp)
+        if (!win.curved && !transparentWindows) {
+            val frameScale = FloatArray(16)
+            System.arraycopy(model, 0, frameScale, 0, 16)
+            Matrix.scaleM(frameScale, 0, win.widthMeters + 0.03f, win.heightMeters + 0.03f, 1f)
+            val frameMvp = Math3D.multiplyMat4(viewProj, frameScale)
             drawSolidUnitQuad(
                 frameMvp,
                 if (isHovered) floatArrayOf(0.22f, 0.74f, 0.97f, 0.35f)
@@ -290,6 +297,7 @@ class SpatialGlRenderer(
         val texMatLoc = GLES20.glGetUniformLocation(progOesPanel, "uTexMatrix")
         val samplerLoc = GLES20.glGetUniformLocation(progOesPanel, "uTexture")
         val alphaLoc = GLES20.glGetUniformLocation(progOesPanel, "uAlpha")
+        val transLoc = GLES20.glGetUniformLocation(progOesPanel, "uTransparentMode")
         val posLoc = GLES20.glGetAttribLocation(progOesPanel, "aPosition")
         val uvLoc = GLES20.glGetAttribLocation(progOesPanel, "aTexCoord")
 
@@ -297,6 +305,7 @@ class SpatialGlRenderer(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, win.oesTextureId)
         GLES20.glUniform1i(samplerLoc, 0)
         GLES20.glUniform1f(alphaLoc, 0.98f)
+        GLES20.glUniform1f(transLoc, if (transparentWindows) 1.0f else 0.0f)
         GLES20.glUniformMatrix4fv(texMatLoc, 1, false, win.texTransformMatrix, 0)
 
         if (win.curved) {
@@ -410,9 +419,9 @@ class SpatialGlRenderer(
             val cx = startX + i * (btnW + gap) + btnW * 0.5f
             val hovered = inputController.hoveredDockAction == spec.action
             val label = when (spec.action) {
-                DockAction.TOGGLE_VR_MODE -> if (stereoVrMode) "VR:ON" else "AR:ON"
-                DockAction.TOGGLE_HANDS -> if (handTrackingManager.enabled) "HANDS" else "NO HND"
-                DockAction.CYCLE_DIM -> "DIM ${(passthroughDimLevel * 100).toInt()}%"
+                DockAction.TOGGLE_VR_MODE -> if (stereoVrMode) "VR:ON" else "FULL"
+                DockAction.TOGGLE_TRANSPARENT -> if (transparentWindows) "GLASS" else "SOLID"
+                DockAction.TOGGLE_FOLLOW -> if (followHeadMode) "FOLLOW" else "ROOM"
                 else -> spec.label
             }
             drawLocalLabelButton(
@@ -486,40 +495,6 @@ class SpatialGlRenderer(
             else -> floatArrayOf(1.0f, 1.0f, 1.0f, 0.78f)
         }
         drawSolidUnitQuad(cursorMvp, color)
-    }
-
-    private fun drawHandSkeletonOverlay() {
-        val hand = inputController.lastHandState
-        if (!hand.detected || hand.landmarksFlat.size < 42) return
-        val now = System.currentTimeMillis()
-        if (now - hand.timestampMs > 350L) return
-
-        // Draw landmarks in NDC space directly so hand feedback stays crisp in both eyes
-        val identity = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
-        val pts = FloatArray(21 * 3)
-        for (i in 0 until 21) {
-            val ndcX = (hand.landmarksFlat[i * 2] - 0.5f) * 2f
-            val ndcY = (0.5f - hand.landmarksFlat[i * 2 + 1]) * 2f
-            pts[i * 3] = ndcX
-            pts[i * 3 + 1] = ndcY
-            pts[i * 3 + 2] = 0f
-        }
-        handLineBuf.position(0)
-        handLineBuf.put(pts, 0, 21 * 3)
-        handLineBuf.position(0)
-
-        GLES20.glUseProgram(progSolid)
-        val mvpLoc = GLES20.glGetUniformLocation(progSolid, "uMvpMatrix")
-        val colLoc = GLES20.glGetUniformLocation(progSolid, "uColor")
-        val posLoc = GLES20.glGetAttribLocation(progSolid, "aPosition")
-        GLES20.glUniformMatrix4fv(mvpLoc, 1, false, identity, 0)
-        val col = if (hand.isPinching) floatArrayOf(0.2f, 0.95f, 0.6f, 0.9f) else floatArrayOf(0.3f, 0.82f, 1.0f, 0.75f)
-        GLES20.glUniform4fv(colLoc, 1, col, 0)
-        GLES20.glEnableVertexAttribArray(posLoc)
-        GLES20.glVertexAttribPointer(posLoc, 3, GLES20.GL_FLOAT, false, 0, handLineBuf)
-        GLES20.glLineWidth(4f)
-        GLES20.glDrawArrays(GLES20.GL_LINE_STRIP, 0, 21)
-        GLES20.glDisableVertexAttribArray(posLoc)
     }
 
     private fun drawCenterVrDivider() {
@@ -636,7 +611,7 @@ class SpatialGlRenderer(
             val texId = genOesTexture()
             val st = SurfaceTexture(texId).apply {
                 setDefaultBufferSize(win.surfaceWidthPx, win.surfaceHeightPx)
-                setOnFrameAvailableListener { win.hasNewFrame = true }
+                setOnFrameAvailableListener { win.hasNewFrame.set(true) }
             }
             val surf = Surface(st)
             win.oesTextureId = texId
@@ -663,20 +638,54 @@ class SpatialGlRenderer(
         }
     }
 
+    private fun computeAimForwardAndRight(): Pair<Vec3, Vec3> {
+        val rawForward = Math3D.extractCameraForward(centerViewMat)
+        val useHoriz = kotlin.math.abs(rawForward.y) < 0.68f
+        val forward = if (useHoriz) {
+            Vec3(rawForward.x, 0f, rawForward.z).let {
+                if (it.lengthSquared() < 1e-4f) Vec3.FORWARD else it.normalized()
+            }
+        } else {
+            rawForward.normalized()
+        }
+        val right = forward.cross(Vec3.UP).let {
+            if (it.lengthSquared() < 1e-4f) Vec3(1f, 0f, 0f) else it.normalized()
+        }
+        return forward to right
+    }
+
+    private fun updateFollowPose(snapshot: List<SpatialWindow>) {
+        val camPos = Math3D.extractCameraPosition(centerViewMat)
+        val (forward, right) = computeAimForwardAndRight()
+
+        val targetDock = camPos + forward * 1.45f + Vec3(0f, -0.56f, 0f)
+        dockCenter = dockCenter.lerp(targetDock, 0.08f)
+        dockOrient = Quat.slerp(dockOrient, Quat.facingDirection(camPos - dockCenter), 0.08f)
+
+        val activeWindows = snapshot.filter { !it.isClosed }
+        activeWindows.forEachIndexed { idx, win ->
+            if (inputController.hoveredWindowId == win.id && inputController.isPointerPressed) return@forEachIndexed
+            val offset = (idx - (activeWindows.size - 1) * 0.5f) * 1.25f
+            val dist = if (win.curved) 2.25f else 1.85f
+            val targetPos = camPos + forward * dist + right * offset + Vec3(0f, 0.04f, 0f)
+            val targetOrient = Quat.facingDirection(camPos - targetPos)
+            win.arAnchor?.detach()
+            win.arAnchor = null
+            win.worldPosition = win.worldPosition.lerp(targetPos, 0.07f)
+            win.worldOrientation = Quat.slerp(win.worldOrientation, targetOrient, 0.07f)
+        }
+    }
+
     fun placeInFrontOfCamera(win: SpatialWindow, offsetIndex: Int = 0) {
         val camPos = Math3D.extractCameraPosition(centerViewMat)
-        val forward = Math3D.extractCameraForward(centerViewMat)
-        val horizForward = Vec3(forward.x, 0f, forward.z).let {
-            if (it.lengthSquared() < 1e-4f) Vec3.FORWARD else it.normalized()
-        }
-        val right = horizForward.cross(Vec3.UP).normalized()
+        val (forward, right) = computeAimForwardAndRight()
         val lateralOffset = when (offsetIndex % 3) {
             0 -> 0f
-            1 -> 0.55f
-            else -> -0.55f
+            1 -> 0.45f
+            else -> -0.45f
         }
-        val dist = if (win.curved) 2.35f else 1.85f
-        val targetPos = camPos + horizForward * dist + right * lateralOffset + Vec3(0f, 0.08f, 0f)
+        val dist = if (win.curved) 2.25f else 1.75f
+        val targetPos = camPos + forward * dist + right * lateralOffset + Vec3(0f, 0.04f, 0f)
         val orient = Quat.facingDirection(camPos - targetPos)
         win.arAnchor?.detach()
         win.arAnchor = trackingProvider.createWorldAnchor(targetPos, orient)
@@ -686,20 +695,16 @@ class SpatialGlRenderer(
 
     private fun recenterAllToCurrentView() {
         val camPos = Math3D.extractCameraPosition(centerViewMat)
-        val forward = Math3D.extractCameraForward(centerViewMat)
-        val horizForward = Vec3(forward.x, 0f, forward.z).let {
-            if (it.lengthSquared() < 1e-4f) Vec3.FORWARD else it.normalized()
-        }
-        val right = horizForward.cross(Vec3.UP).normalized()
+        val (forward, right) = computeAimForwardAndRight()
 
-        dockCenter = camPos + horizForward * 1.45f + Vec3(0f, -0.56f, 0f)
+        dockCenter = camPos + forward * 1.45f + Vec3(0f, -0.56f, 0f)
         dockOrient = Quat.facingDirection(camPos - dockCenter)
 
-        val snapshot = synchronized(windows) { windows.toList() }
+        val snapshot = synchronized(windows) { windows.filter { !it.isClosed } }
         snapshot.forEachIndexed { idx, win ->
-            val offset = (idx - (snapshot.size - 1) * 0.5f) * 1.35f
-            val dist = if (win.curved) 2.35f else 1.90f
-            val pos = camPos + horizForward * dist + right * offset + Vec3(0f, 0.08f, 0f)
+            val offset = (idx - (snapshot.size - 1) * 0.5f) * 1.30f
+            val dist = if (win.curved) 2.25f else 1.75f
+            val pos = camPos + forward * dist + right * offset + Vec3(0f, 0.04f, 0f)
             val orient = Quat.facingDirection(camPos - pos)
             win.arAnchor?.detach()
             win.arAnchor = trackingProvider.createWorldAnchor(pos, orient)

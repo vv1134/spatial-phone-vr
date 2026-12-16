@@ -36,16 +36,18 @@ import com.spatialphone.vr.spatial.Vec3
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
 /**
- * Provides rear-camera passthrough texture updates, camera tracking matrices (ARCore 6DoF when
- * available, Camera2 + Gyroscope 3DoF fallback otherwise), and throttled CPU frames for
- * MediaPipe hand tracking.
+ * Provides smooth rear-camera passthrough texture updates and head tracking.
+ * Defaults to Camera2 + GAME_ROTATION_VECTOR (60 FPS, zero compass jitter, zero ARCore flicker),
+ * with optional ARCore 6DoF room anchoring that holds last valid pose during brief tracking drops.
  */
 class PassthroughTrackingProvider(
     private val activity: Activity,
-    private val handTrackingManager: HandTrackingManager
+    private val handTrackingManager: HandTrackingManager,
+    private val onFirstTrackingReady: () -> Unit
 ) : SensorEventListener {
 
     enum class TrackingMode {
@@ -56,11 +58,15 @@ class PassthroughTrackingProvider(
 
     @Volatile var mode: TrackingMode = TrackingMode.INITIALIZING
         private set
-    @Volatile var statusSummary: String = "Initializing camera..."
+    @Volatile var statusSummary: String = "Starting camera..."
+        private set
+    @Volatile var arCore6DofEnabled: Boolean = false
         private set
 
     var cameraTextureId: Int = 0
         private set
+
+    val cameraTexMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
     // ARCore state
     private var arSession: Session? = null
@@ -68,8 +74,11 @@ class PassthroughTrackingProvider(
     private var lastGeoWidth: Int = 0
     private var lastGeoHeight: Int = 0
     private var arCoreFrameAvailable = false
+    private val lastValidArViewMat = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val lastValidArProjMat = FloatArray(16)
+    private var hasValidArPose = false
 
-    // Camera2 + Gyro fallback state
+    // Camera2 + Gyro state
     private var fallbackSurfaceTexture: SurfaceTexture? = null
     private var fallbackSurface: Surface? = null
     private var cameraDevice: CameraDevice? = null
@@ -78,15 +87,20 @@ class PassthroughTrackingProvider(
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var sensorOrientationDeg: Int = 90
-    @Volatile private var fallbackFramePending = false
+    private var cameraAspect: Float = 16f / 9f
+    private val fallbackFramePending = AtomicBoolean(false)
 
     private val sensorManager by lazy {
         activity.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     }
+    private val gyroLock = Any()
     private val rawRotMat = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val remappedRotMat = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val alignedRotMat = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val gyroViewMat = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
-    private var hasGyroSample = false
+    private var smoothedGyroQuat: Quat = Quat.IDENTITY
+    @Volatile private var hasGyroSample = false
+    private var firstSampleNotified = false
     private var lastHandFeedMs = 0L
 
     private val ndcQuad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
@@ -100,14 +114,29 @@ class PassthroughTrackingProvider(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .apply {
-            put(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
+            put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
             position(0)
         }
+
+    fun setArCore6Dof(enabled: Boolean): Boolean {
+        if (arCore6DofEnabled == enabled) return true
+        if (enabled) {
+            val avail = runCatching { ArCoreApk.getInstance().checkAvailability(activity) }.getOrNull()
+            if (avail != ArCoreApk.Availability.SUPPORTED_INSTALLED) {
+                statusSummary = "Google Play Services for AR not installed"
+                return false
+            }
+        }
+        arCore6DofEnabled = enabled
+        onPause()
+        onResume()
+        return true
+    }
 
     fun onGlSurfaceCreated(oesTextureId: Int) {
         cameraTextureId = oesTextureId
         val session = arSession
-        if (session != null) {
+        if (mode == TrackingMode.ARCORE_6DOF && session != null) {
             runCatching { session.setCameraTextureNames(intArrayOf(cameraTextureId)) }
         } else if (mode == TrackingMode.GYRO_CAMERA2_3DOF) {
             startCamera2OnTexture()
@@ -116,17 +145,17 @@ class PassthroughTrackingProvider(
 
     fun onResume() {
         resolveRearCameraOrientation()
-        val availability = runCatching {
-            ArCoreApk.getInstance().checkAvailability(activity)
-        }.getOrNull()
-
-        if (availability == ArCoreApk.Availability.SUPPORTED_INSTALLED) {
-            if (tryStartArCore()) return
+        firstSampleNotified = false
+        if (arCore6DofEnabled) {
+            val availability = runCatching {
+                ArCoreApk.getInstance().checkAvailability(activity)
+            }.getOrNull()
+            if (availability == ArCoreApk.Availability.SUPPORTED_INSTALLED && tryStartArCore()) {
+                return
+            }
+            arCore6DofEnabled = false
         }
-        startFallbackMode(
-            if (availability?.isSupported == true) "Gyro 3DoF (Install AR Services for 6DoF)"
-            else "Gyro 3DoF + Camera2 Passthrough"
-        )
+        startFallbackMode("Camera2 + Smooth Gyro (60 FPS)")
     }
 
     private fun resolveRearCameraOrientation() {
@@ -136,8 +165,15 @@ class PassthroughTrackingProvider(
                 camMgr.getCameraCharacteristics(id)
                     .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
             } ?: camMgr.cameraIdList.firstOrNull() ?: return
-            sensorOrientationDeg = camMgr.getCameraCharacteristics(rearId)
-                .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val chars = camMgr.getCameraCharacteristics(rearId)
+            sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = streamMap?.getOutputSizes(SurfaceTexture::class.java)
+            val chosen = sizes?.firstOrNull { it.width == 1280 && it.height == 720 }
+                ?: sizes?.firstOrNull { it.width in 960..1920 && it.height in 540..1080 }
+            if (chosen != null && chosen.height > 0) {
+                cameraAspect = chosen.width.toFloat() / chosen.height.toFloat()
+            }
         }
     }
 
@@ -154,6 +190,7 @@ class PassthroughTrackingProvider(
 
     private fun tryStartArCore(): Boolean {
         return try {
+            Matrix.setIdentityM(cameraTexMatrix, 0)
             val session = arSession ?: Session(activity).also {
                 val cfg = Config(it).apply {
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
@@ -168,7 +205,7 @@ class PassthroughTrackingProvider(
             }
             session.resume()
             mode = TrackingMode.ARCORE_6DOF
-            statusSummary = "ARCore 6DoF Spatial Lock Active"
+            statusSummary = "ARCore 6DoF Room Lock Active"
             true
         } catch (t: Throwable) {
             Log.w(TAG, "ARCore unavailable, falling back to Camera2+Gyro: ${t.message}")
@@ -181,8 +218,9 @@ class PassthroughTrackingProvider(
     private fun startFallbackMode(label: String) {
         mode = TrackingMode.GYRO_CAMERA2_3DOF
         statusSummary = label
-        val rotSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        // Prefer GAME_ROTATION_VECTOR (no magnetometer jitter indoors/near VR magnets)
+        val rotSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         if (rotSensor != null) {
             sensorManager.registerListener(this, rotSensor, SensorManager.SENSOR_DELAY_GAME)
         }
@@ -210,16 +248,18 @@ class PassthroughTrackingProvider(
 
         val st = SurfaceTexture(cameraTextureId).apply {
             setDefaultBufferSize(1280, 720)
-            setOnFrameAvailableListener { fallbackFramePending = true }
+            setOnFrameAvailableListener { fallbackFramePending.set(true) }
         }
         fallbackSurfaceTexture = st
         val previewSurface = Surface(st).also { fallbackSurface = it }
 
-        val reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
+        val reader = ImageReader.newInstance(480, 360, ImageFormat.YUV_420_888, 2).apply {
             setOnImageAvailableListener({ r ->
                 val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                 try {
-                    feedHandTrackerIfNeeded(img)
+                    if (handTrackingManager.enabled && handTrackingManager.isReady()) {
+                        feedHandTrackerIfNeeded(img)
+                    }
                 } finally {
                     img.close()
                 }
@@ -235,7 +275,7 @@ class PassthroughTrackingProvider(
                         val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                             addTarget(previewSurface)
                             addTarget(reader.surface)
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                         }
                         @Suppress("DEPRECATION")
                         camera.createCaptureSession(
@@ -298,10 +338,6 @@ class PassthroughTrackingProvider(
         }
     }
 
-    /**
-     * Updates camera texture and computes current center View & Projection matrices.
-     * Returns true when ARCore has active 6DoF tracking.
-     */
     fun updateFrame(
         eyeViewportW: Int,
         eyeViewportH: Int,
@@ -314,6 +350,7 @@ class PassthroughTrackingProvider(
             val session = arSession
             if (session != null) {
                 try {
+                    Matrix.setIdentityM(cameraTexMatrix, 0)
                     val frame: Frame = session.update()
                     val cam = frame.camera
                     if (frame.hasDisplayGeometryChanged() || !arCoreFrameAvailable) {
@@ -332,9 +369,20 @@ class PassthroughTrackingProvider(
                     feedHandTrackerFromArCore(frame)
 
                     if (cam.trackingState == TrackingState.TRACKING) {
-                        cam.getViewMatrix(outViewMatrix, 0)
-                        cam.getProjectionMatrix(outProjMatrix, 0, 0.08f, 40f)
+                        cam.getViewMatrix(lastValidArViewMat, 0)
+                        cam.getProjectionMatrix(lastValidArProjMat, 0, 0.08f, 40f)
+                        System.arraycopy(lastValidArViewMat, 0, outViewMatrix, 0, 16)
+                        System.arraycopy(lastValidArProjMat, 0, outProjMatrix, 0, 16)
+                        if (!hasValidArPose) {
+                            hasValidArPose = true
+                            onFirstTrackingReady()
+                        }
                         return true
+                    } else if (hasValidArPose) {
+                        // Hold last valid pose smoothly instead of jumping/blinking to origin
+                        System.arraycopy(lastValidArViewMat, 0, outViewMatrix, 0, 16)
+                        System.arraycopy(lastValidArProjMat, 0, outProjMatrix, 0, 16)
+                        return false
                     } else {
                         Matrix.setIdentityM(outViewMatrix, 0)
                         cam.getProjectionMatrix(outProjMatrix, 0, 0.08f, 40f)
@@ -346,44 +394,46 @@ class PassthroughTrackingProvider(
             }
         }
 
-        // Camera2 + Gyroscope 3DoF path
-        if (fallbackFramePending) {
-            fallbackFramePending = false
-            runCatching { fallbackSurfaceTexture?.updateTexImage() }
+        // Camera2 + Smoothed Gyroscope path
+        if (fallbackFramePending.compareAndSet(true, false)) {
+            runCatching {
+                fallbackSurfaceTexture?.updateTexImage()
+                fallbackSurfaceTexture?.getTransformMatrix(cameraTexMatrix)
+            }
         }
-        // Standard landscape sensor texture UV (aspect-preserving center crop)
         updateFallbackCameraUvs(aspect)
 
-        if (hasGyroSample) {
-            System.arraycopy(gyroViewMat, 0, outViewMatrix, 0, 16)
-        } else {
-            Matrix.setIdentityM(outViewMatrix, 0)
+        synchronized(gyroLock) {
+            if (hasGyroSample) {
+                System.arraycopy(gyroViewMat, 0, outViewMatrix, 0, 16)
+            } else {
+                Matrix.setIdentityM(outViewMatrix, 0)
+            }
         }
-        val proj = Math3D.perspectiveMat4(Math.toRadians(62.0).toFloat(), aspect, 0.08f, 40f)
+        val proj = Math3D.perspectiveMat4(Math.toRadians(60.0).toFloat(), aspect, 0.08f, 40f)
         System.arraycopy(proj, 0, outProjMatrix, 0, 16)
         return false
     }
 
     private fun updateFallbackCameraUvs(eyeAspect: Float) {
-        val camAspect = 16f / 9f
         var uMin = 0f; var uMax = 1f
         var vMin = 0f; var vMax = 1f
-        if (camAspect > eyeAspect) {
-            val keep = (eyeAspect / camAspect).coerceIn(0.3f, 1f)
+        if (cameraAspect > eyeAspect) {
+            val keep = (eyeAspect / cameraAspect).coerceIn(0.35f, 1f)
             val pad = (1f - keep) * 0.5f
             uMin = pad; uMax = 1f - pad
         } else {
-            val keep = (camAspect / eyeAspect).coerceIn(0.3f, 1f)
+            val keep = (cameraAspect / eyeAspect).coerceIn(0.35f, 1f)
             val pad = (1f - keep) * 0.5f
             vMin = pad; vMax = 1f - pad
         }
-        // OpenGL quad corners: (-1,-1), (1,-1), (-1,1), (1,1); SurfaceTexture Y is inverted
+        // Standard bottom-up OpenGL UVs; cameraTexMatrix handles orientation and Y-flip.
         cameraTexCoordsBuffer.position(0)
         cameraTexCoordsBuffer.put(floatArrayOf(
-            uMin, vMax,
-            uMax, vMax,
             uMin, vMin,
-            uMax, vMin
+            uMax, vMin,
+            uMin, vMax,
+            uMax, vMax
         ))
         cameraTexCoordsBuffer.position(0)
     }
@@ -391,7 +441,7 @@ class PassthroughTrackingProvider(
     private fun feedHandTrackerFromArCore(frame: Frame) {
         if (!handTrackingManager.enabled || !handTrackingManager.isReady()) return
         val now = System.currentTimeMillis()
-        if (now - lastHandFeedMs < 55L) return
+        if (now - lastHandFeedMs < 80L) return
         lastHandFeedMs = now
 
         val img = try {
@@ -407,7 +457,9 @@ class PassthroughTrackingProvider(
     }
 
     private fun feedHandTrackerIfNeeded(image: android.media.Image) {
-        if (!handTrackingManager.enabled || !handTrackingManager.isReady()) return
+        val now = System.currentTimeMillis()
+        if (now - lastHandFeedMs < 80L) return
+        lastHandFeedMs = now
         val displayDeg = when (lastDisplayRotation) {
             Surface.ROTATION_0 -> 0
             Surface.ROTATION_90 -> 90
@@ -418,7 +470,7 @@ class PassthroughTrackingProvider(
         val uprightDeg = (sensorOrientationDeg - displayDeg + 360) % 360
         val bmp = YuvBitmapConverter.toDownscaledBitmap(
             image = image,
-            targetMaxWidth = 240,
+            targetMaxWidth = 224,
             rotationDegrees = uprightDeg
         ) ?: return
         handTrackingManager.processFrameAsync(bmp)
@@ -437,23 +489,48 @@ class PassthroughTrackingProvider(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR ||
-            event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR
+        if (event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR ||
+            event.sensor.type == Sensor.TYPE_ROTATION_VECTOR
         ) {
             SensorManager.getRotationMatrixFromVector(rawRotMat, event.values)
+            @Suppress("DEPRECATION")
             val rotation = activity.windowManager.defaultDisplay.rotation
             when (rotation) {
                 Surface.ROTATION_90 -> SensorManager.remapCoordinateSystem(
                     rawRotMat, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remappedRotMat
+                )
+                Surface.ROTATION_180 -> SensorManager.remapCoordinateSystem(
+                    rawRotMat, SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Y, remappedRotMat
                 )
                 Surface.ROTATION_270 -> SensorManager.remapCoordinateSystem(
                     rawRotMat, SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X, remappedRotMat
                 )
                 else -> System.arraycopy(rawRotMat, 0, remappedRotMat, 0, 16)
             }
-            // View matrix is transpose/inverse of camera-to-world rotation
-            Matrix.transposeM(gyroViewMat, 0, remappedRotMat, 0)
-            hasGyroSample = true
+
+            // SensorManager outputs row-major R_world_from_device, which in OpenGL column-major
+            // layout is already M_device_from_world. Rotate ENU world (+Z up) into GL world (+Y up, -Z forward).
+            Matrix.rotateM(alignedRotMat, 0, remappedRotMat, 0, 90f, 1f, 0f, 0f)
+            val targetQuat = Quat.fromRotationMatrix4(alignedRotMat)
+
+            var shouldNotifyFirst = false
+            synchronized(gyroLock) {
+                if (!hasGyroSample) {
+                    smoothedGyroQuat = targetQuat
+                    hasGyroSample = true
+                    if (!firstSampleNotified) {
+                        firstSampleNotified = true
+                        shouldNotifyFirst = true
+                    }
+                } else {
+                    smoothedGyroQuat = Quat.slerp(smoothedGyroQuat, targetQuat, 0.30f)
+                }
+                val mat = smoothedGyroQuat.toMatrix4()
+                System.arraycopy(mat, 0, gyroViewMat, 0, 16)
+            }
+            if (shouldNotifyFirst) {
+                onFirstTrackingReady()
+            }
         }
     }
 

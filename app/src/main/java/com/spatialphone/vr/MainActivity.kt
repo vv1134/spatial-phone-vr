@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Switch
@@ -36,8 +37,14 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var glView: SpatialGlSurfaceView
-    private lateinit var hudTogglePill: Button
+    private lateinit var topBarScroller: HorizontalScrollView
+    private lateinit var exitVrPill: Button
     private lateinit var setupDrawer: LinearLayout
+
+    private lateinit var btnModeToggle: Button
+    private lateinit var btnGlassToggle: Button
+    private lateinit var btnFollowToggle: Button
+
     private lateinit var statusLabel: TextView
     private lateinit var shizukuStatusLabel: TextView
     private lateinit var shizukuConnectBtn: Button
@@ -73,8 +80,21 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyFullscreen()
 
-        handTrackingManager = HandTrackingManager(this).apply { initializeAsync() }
-        trackingProvider = PassthroughTrackingProvider(this, handTrackingManager)
+        // Keep Hand Tracking opt-in by default so Camera2 + Gyro runs at full 60 FPS with zero lag
+        handTrackingManager = HandTrackingManager(this).apply {
+            enabled = false
+            initializeAsync()
+        }
+
+        trackingProvider = PassthroughTrackingProvider(
+            activity = this,
+            handTrackingManager = handTrackingManager,
+            onFirstTrackingReady = {
+                if (::renderer.isInitialized) {
+                    renderer.requestRecenter()
+                }
+            }
+        )
 
         shizukuBridge = ShizukuBridge(this) { state ->
             windowManager.onShizukuStateChanged(state)
@@ -120,61 +140,134 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        hudTogglePill = Button(this).apply {
-            text = "VR Setup"
-            textSize = 12f
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setPadding(24, 8, 24, 8)
+        // Compact non-blocking top bar for Full Screen Mode
+        val barRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(12, 10, 12, 10)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#B00F172A"))
-                cornerRadius = 40f
+                setColor(Color.parseColor("#BF0B1120"))
+                cornerRadius = 32f
                 setStroke(2, Color.parseColor("#38BDF8"))
             }
-            setOnClickListener { toggleSetupDrawer() }
+        }
+
+        btnModeToggle = makeBarChip("Mode: Full Screen", "#F59E0B") {
+            setVrMode(!renderer.stereoVrMode)
+        }
+        btnGlassToggle = makeBarChip("View: Solid", "#06B6D4") {
+            renderer.transparentWindows = !renderer.transparentWindows
+            syncUiControls()
+        }
+        btnFollowToggle = makeBarChip("Pin: Room", "#6366F1") {
+            renderer.followHeadMode = !renderer.followHeadMode
+            if (!renderer.followHeadMode) renderer.requestRecenter()
+            syncUiControls()
+        }
+        val btnYt = makeBarChip("+ YouTube", "#DC2626") {
+            windowManager.openYouTubeCinema()
+        }
+        val btnBrowser = makeBarChip("+ Browser", "#0284C7") {
+            windowManager.openBrowser()
+        }
+        val btnApps = makeBarChip("All Apps", "#7C3AED") {
+            windowManager.toggleAppLauncher()
+        }
+        val btnKeys = makeBarChip("Keys", "#0D9488") {
+            windowManager.toggleKeyboard()
+        }
+        val btnRecenter = makeBarChip("Recenter", "#10B981") {
+            inputController.resetCursorToCenter()
+            renderer.requestRecenter()
+        }
+        val btnSettings = makeBarChip("Settings", "#334155") {
+            toggleSetupDrawer()
+        }
+
+        val chips = listOf(
+            btnModeToggle, btnGlassToggle, btnFollowToggle,
+            btnYt, btnBrowser, btnApps, btnKeys, btnRecenter, btnSettings
+        )
+        chips.forEachIndexed { i, btn ->
+            barRow.addView(
+                btn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 72).apply {
+                    if (i < chips.lastIndex) rightMargin = 8
+                }
+            )
+        }
+
+        topBarScroller = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(barRow, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         rootContainer.addView(
-            hudTogglePill,
+            topBarScroller,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.TOP or Gravity.START
-                setMargins(22, 18, 0, 0)
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                setMargins(16, 14, 16, 0)
             }
         )
 
-        setupDrawer = buildSetupDrawer()
+        // Subtle tiny exit button in VR Mode (never crosses the eye center line)
+        exitVrPill = makeBarChip("Exit VR (Vol-)", "#990F172A").apply {
+            visibility = View.GONE
+            setOnClickListener { setVrMode(false) }
+        }
+        rootContainer.addView(
+            exitVrPill,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 64).apply {
+                gravity = Gravity.TOP or Gravity.START
+                setMargins(12, 10, 0, 0)
+            }
+        )
+
+        setupDrawer = buildSetupDrawer().apply {
+            visibility = View.GONE
+        }
         rootContainer.addView(
             setupDrawer,
-            FrameLayout.LayoutParams(820, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            FrameLayout.LayoutParams(780, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                setMargins(24, 24, 24, 24)
+                setMargins(20, 102, 20, 20)
             }
         )
 
         setContentView(rootContainer)
+        syncUiControls()
         refreshStatusLabels()
     }
 
     private fun buildSetupDrawer(): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(28, 22, 28, 22)
+            setPadding(24, 20, 24, 20)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E60B1120"))
-                cornerRadius = 28f
+                setColor(Color.parseColor("#EB0B1120"))
+                cornerRadius = 26f
                 setStroke(2, Color.parseColor("#38BDF8"))
             }
         }
 
-        val header = TextView(this).apply {
-            text = "SpatialPhone VR • Mixed Reality Control"
-            setTextColor(Color.WHITE)
-            textSize = 17f
-            setPadding(0, 0, 0, 6)
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
+        val header = TextView(this).apply {
+            text = "SpatialPhone VR • Advanced Settings"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+        }
+        val closeBtn = makeBarChip("Close", "#475569") {
+            setupDrawer.visibility = View.GONE
+        }
+        headerRow.addView(header, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 64))
+
         statusLabel = TextView(this).apply {
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12f
-            setPadding(0, 0, 0, 10)
+            setPadding(0, 6, 0, 10)
         }
 
         // Shizuku status + connect row
@@ -192,35 +285,26 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             textSize = 12f
         }
-        shizukuConnectBtn = makePillButton("Connect Shizuku", "#0284C7") {
+        shizukuConnectBtn = makeBarChip("Connect Shizuku", "#0284C7") {
             if (shizukuBridge.isConnected) {
                 Toast.makeText(this, shizukuBridge.getLastDiagnostics(), Toast.LENGTH_LONG).show()
             } else {
                 shizukuBridge.requestPermissionOrBind()
             }
         }
-        val openShizukuAppBtn = makePillButton("Open App", "#334155") {
+        val openShizukuAppBtn = makeBarChip("Open App", "#334155") {
             val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
             if (launch != null) startActivity(launch)
             else Toast.makeText(this, "Shizuku app not installed", Toast.LENGTH_SHORT).show()
         }
         shizukuRow.addView(shizukuStatusLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        shizukuRow.addView(shizukuConnectBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 76).apply { rightMargin = 8 })
-        shizukuRow.addView(openShizukuAppBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 76))
+        shizukuRow.addView(shizukuConnectBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 68).apply { rightMargin = 8 })
+        shizukuRow.addView(openShizukuAppBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 68))
 
         // Toggles row
         val togglesRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 12, 0, 8)
-        }
-        val vrSwitch = Switch(this).apply {
-            text = "VR Box SBS "
-            isChecked = renderer.stereoVrMode
-            setTextColor(Color.WHITE)
-            setOnCheckedChangeListener { _, checked ->
-                renderer.stereoVrMode = checked
-                if (checked && pointerCapturePreferred) requestMouseCapture()
-            }
         }
         val handSwitch = Switch(this).apply {
             text = "Hand Pinch "
@@ -237,16 +321,47 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setOnCheckedChangeListener { _, checked ->
                 pointerCapturePreferred = checked
-                if (checked) requestMouseCapture() else glView.releasePointerCapture()
+                if (checked && renderer.stereoVrMode) requestMouseCapture() else glView.releasePointerCapture()
             }
         }
-        togglesRow.addView(vrSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val arCoreSwitch = Switch(this).apply {
+            text = "6DoF ARCore "
+            isChecked = trackingProvider.arCore6DofEnabled
+            setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { sw, checked ->
+                val ok = trackingProvider.setArCore6Dof(checked)
+                if (!ok) {
+                    sw.isChecked = false
+                    Toast.makeText(this@MainActivity, "ARCore not installed — using smooth Gyro", Toast.LENGTH_SHORT).show()
+                }
+                refreshStatusLabels()
+            }
+        }
         togglesRow.addView(handSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         togglesRow.addView(mouseLockSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        togglesRow.addView(arCoreSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        // IPD slider
+        // Background dim & IPD sliders
+        val dimLabel = TextView(this).apply {
+            text = "Background Dim (Solid Mode): 0%"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+        }
+        val dimSeek = SeekBar(this).apply {
+            max = 85
+            progress = 0
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    renderer.passthroughDimLevel = p / 100f
+                    dimLabel.text = "Background Dim (Solid Mode): $p%"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+            })
+        }
+
         val ipdLabel = TextView(this).apply {
-            text = "Eye Distance (IPD): 64 mm"
+            text = "VR Eye Distance (IPD): 64 mm"
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 12f
         }
@@ -257,66 +372,60 @@ class MainActivity : AppCompatActivity() {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val mm = 54 + p
                     renderer.ipdMeters = mm / 1000f
-                    ipdLabel.text = "Eye Distance (IPD): $mm mm"
+                    ipdLabel.text = "VR Eye Distance (IPD): $mm mm"
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) = Unit
                 override fun onStopTrackingTouch(sb: SeekBar?) = Unit
             })
         }
 
-        // Quick action buttons
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 10, 0, 0)
-        }
-        val btnYt = makePillButton("+ YouTube", "#DC2626") {
-            windowManager.openYouTubeCinema()
-            hideSetupDrawerForVr()
-        }
-        val btnBrowser = makePillButton("+ Browser", "#0284C7") {
-            windowManager.openBrowser()
-            hideSetupDrawerForVr()
-        }
-        val btnApps = makePillButton("All Apps", "#7C3AED") {
-            windowManager.toggleAppLauncher()
-            hideSetupDrawerForVr()
-        }
-        val btnRecenter = makePillButton("Recenter", "#0D9488") {
-            renderer.requestRecenter()
-        }
-        val btnEnterVr = makePillButton("Hide & Put in VR Box", "#16A34A") {
-            hideSetupDrawerForVr()
-        }
-
-        actionRow.addView(btnYt, LinearLayout.LayoutParams(0, 82, 1f).apply { rightMargin = 8 })
-        actionRow.addView(btnBrowser, LinearLayout.LayoutParams(0, 82, 1f).apply { rightMargin = 8 })
-        actionRow.addView(btnApps, LinearLayout.LayoutParams(0, 82, 1f).apply { rightMargin = 8 })
-        actionRow.addView(btnRecenter, LinearLayout.LayoutParams(0, 82, 1f).apply { rightMargin = 8 })
-        actionRow.addView(btnEnterVr, LinearLayout.LayoutParams(0, 82, 1.35f))
-
-        card.addView(header)
+        card.addView(headerRow)
         card.addView(statusLabel)
         card.addView(shizukuRow)
         card.addView(togglesRow)
+        card.addView(dimLabel)
+        card.addView(dimSeek)
         card.addView(ipdLabel)
         card.addView(ipdSeek)
-        card.addView(actionRow)
         return card
     }
 
-    private fun makePillButton(text: String, hexColor: String, onClick: () -> Unit): Button {
+    private fun makeBarChip(text: String, hexColor: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             this.text = text
             setTextColor(Color.WHITE)
             isAllCaps = false
             textSize = 12f
-            setPadding(14, 6, 14, 6)
+            setPadding(22, 4, 22, 4)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(hexColor))
-                cornerRadius = 18f
+                cornerRadius = 24f
             }
             setOnClickListener { onClick() }
         }
+    }
+
+    private fun setVrMode(vrEnabled: Boolean) {
+        renderer.stereoVrMode = vrEnabled
+        setupDrawer.visibility = View.GONE
+        syncUiControls()
+        if (vrEnabled) {
+            if (pointerCapturePreferred) requestMouseCapture()
+            Toast.makeText(this, "VR Mode ON • Vol- to exit VR", Toast.LENGTH_SHORT).show()
+        } else {
+            glView.releasePointerCapture()
+        }
+        renderer.requestRecenter()
+    }
+
+    private fun syncUiControls() {
+        val isVr = renderer.stereoVrMode
+        topBarScroller.visibility = if (isVr) View.GONE else View.VISIBLE
+        exitVrPill.visibility = if (isVr) View.VISIBLE else View.GONE
+
+        btnModeToggle.text = if (isVr) "Mode: VR 2-Side" else "Mode: Full Screen"
+        btnGlassToggle.text = if (renderer.transparentWindows) "View: Transparent" else "View: Solid"
+        btnFollowToggle.text = if (renderer.followHeadMode) "Pin: Follow" else "Pin: Room"
     }
 
     private fun handleDockAction(action: DockAction) {
@@ -325,24 +434,14 @@ class MainActivity : AppCompatActivity() {
             DockAction.NEW_BROWSER -> windowManager.openBrowser()
             DockAction.TOGGLE_APPS -> windowManager.toggleAppLauncher()
             DockAction.TOGGLE_KEYBOARD -> windowManager.toggleKeyboard()
-            DockAction.TOGGLE_VR_MODE -> {
-                renderer.stereoVrMode = !renderer.stereoVrMode
-                Toast.makeText(
-                    this,
-                    if (renderer.stereoVrMode) "Stereo VR Box Mode" else "Mono AR Test Mode",
-                    Toast.LENGTH_SHORT
-                ).show()
+            DockAction.TOGGLE_VR_MODE -> setVrMode(!renderer.stereoVrMode)
+            DockAction.TOGGLE_TRANSPARENT -> {
+                renderer.transparentWindows = !renderer.transparentWindows
+                syncUiControls()
             }
-            DockAction.TOGGLE_HANDS -> {
-                handTrackingManager.enabled = !handTrackingManager.enabled
-                refreshStatusLabels()
-            }
-            DockAction.CYCLE_DIM -> {
-                renderer.passthroughDimLevel = when {
-                    renderer.passthroughDimLevel < 0.25f -> 0.45f
-                    renderer.passthroughDimLevel < 0.65f -> 0.80f
-                    else -> 0.10f
-                }
+            DockAction.TOGGLE_FOLLOW -> {
+                renderer.followHeadMode = !renderer.followHeadMode
+                syncUiControls()
             }
             DockAction.RECENTER -> {
                 inputController.resetCursorToCenter()
@@ -353,18 +452,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleSetupDrawer() {
         if (setupDrawer.visibility == View.VISIBLE) {
-            hideSetupDrawerForVr()
+            setupDrawer.visibility = View.GONE
         } else {
             setupDrawer.visibility = View.VISIBLE
             glView.releasePointerCapture()
             refreshStatusLabels()
-        }
-    }
-
-    private fun hideSetupDrawerForVr() {
-        setupDrawer.visibility = View.GONE
-        if (pointerCapturePreferred) {
-            requestMouseCapture()
         }
     }
 
@@ -376,7 +468,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshStatusLabels() {
         if (!::statusLabel.isInitialized) return
         val handTxt = if (!handTrackingManager.enabled) "Hands: Off" else handTrackingManager.statusText
-        statusLabel.text = "${trackingProvider.statusSummary}  •  $handTxt  •  Vol- = Setup, Vol+ = Click"
+        statusLabel.text = "${trackingProvider.statusSummary}  •  $handTxt"
     }
 
     private fun updateShizukuUi(state: ShizukuBridge.State) {
@@ -427,12 +519,18 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                toggleSetupDrawer()
+                if (renderer.stereoVrMode) {
+                    setVrMode(false)
+                } else {
+                    toggleSetupDrawer()
+                }
                 return true
             }
             KeyEvent.KEYCODE_BACK -> {
                 if (setupDrawer.visibility == View.VISIBLE) {
-                    hideSetupDrawerForVr()
+                    setupDrawer.visibility = View.GONE
+                } else if (renderer.stereoVrMode) {
+                    setVrMode(false)
                 } else {
                     windowManager.sendKeyToFocusedWindow(KeyEvent.KEYCODE_BACK)
                 }

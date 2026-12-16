@@ -23,6 +23,9 @@ data class Vec3(val x: Float = 0f, val y: Float = 0f, val z: Float = 0f) {
     fun lengthSquared(): Float = x * x + y * y + z * z
     fun length(): Float = sqrt(lengthSquared())
 
+    fun lerp(target: Vec3, t: Float): Vec3 =
+        Vec3(x + (target.x - x) * t, y + (target.y - y) * t, z + (target.z - z) * t)
+
     fun normalized(): Vec3 {
         val len = length()
         return if (len > 1e-6f) Vec3(x / len, y / len, z / len) else Vec3(0f, 0f, 1f)
@@ -79,8 +82,60 @@ data class Quat(val x: Float = 0f, val y: Float = 0f, val z: Float = 0f, val w: 
     companion object {
         val IDENTITY = Quat(0f, 0f, 0f, 1f)
 
+        fun slerp(a: Quat, b: Quat, t: Float): Quat {
+            var dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+            var bx = b.x; var by = b.y; var bz = b.z; var bw = b.w
+            if (dot < 0f) {
+                dot = -dot
+                bx = -bx; by = -by; bz = -bz; bw = -bw
+            }
+            if (dot > 0.9995f) {
+                return Quat(
+                    a.x + t * (bx - a.x),
+                    a.y + t * (by - a.y),
+                    a.z + t * (bz - a.z),
+                    a.w + t * (bw - a.w)
+                ).normalized()
+            }
+            val theta0 = kotlin.math.acos(dot.coerceIn(-1f, 1f))
+            val theta = theta0 * t
+            val sinTheta = sin(theta)
+            val sinTheta0 = sin(theta0)
+            val s0 = cos(theta) - dot * sinTheta / sinTheta0
+            val s1 = sinTheta / sinTheta0
+            return Quat(
+                s0 * a.x + s1 * bx,
+                s0 * a.y + s1 * by,
+                s0 * a.z + s1 * bz,
+                s0 * a.w + s1 * bw
+            ).normalized()
+        }
+
         /**
-         * Builds an orientation whose local +Z points along [forwardTarget] (towards the viewer)
+         * Extracts rotation quaternion from a column-major 4x4 rotation matrix.
+         */
+        fun fromRotationMatrix4(m: FloatArray): Quat {
+            val m00 = m[0]; val m10 = m[1]; val m20 = m[2]
+            val m01 = m[4]; val m11 = m[5]; val m21 = m[6]
+            val m02 = m[8]; val m12 = m[9]; val m22 = m[10]
+            val trace = m00 + m11 + m22
+            return if (trace > 0f) {
+                val s = sqrt(trace + 1f) * 2f
+                Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s)
+            } else if (m00 > m11 && m00 > m22) {
+                val s = sqrt(1f + m00 - m11 - m22) * 2f
+                Quat(0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+            } else if (m11 > m22) {
+                val s = sqrt(1f + m11 - m00 - m22) * 2f
+                Quat((m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s)
+            } else {
+                val s = sqrt(1f + m22 - m00 - m11) * 2f
+                Quat((m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s)
+            }.normalized()
+        }
+
+        /**
+         * Builds an orientation whose local +Z points along [forwardPlusZ] (towards the viewer)
          * and local +Y stays aligned with [upHint].
          */
         fun facingDirection(forwardPlusZ: Vec3, upHint: Vec3 = Vec3.UP): Quat {

@@ -4,6 +4,8 @@ import android.app.Presentation
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -14,6 +16,7 @@ import android.view.Gravity
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.GridLayout
 import android.widget.ImageView
@@ -41,7 +44,7 @@ class AppLauncherPresentation(
         val label: String,
         val packageName: String,
         val activityName: String,
-        val icon: Drawable
+        val iconBitmap: Bitmap
     )
 
     private lateinit var rootLayout: LinearLayout
@@ -53,6 +56,7 @@ class AppLauncherPresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window?.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
         val ctx = context
 
         rootLayout = LinearLayout(ctx).apply {
@@ -209,7 +213,7 @@ class AppLauncherPresentation(
                         label = info.loadLabel(pm).toString(),
                         packageName = info.activityInfo.packageName,
                         activityName = info.activityInfo.name,
-                        icon = info.loadIcon(pm)
+                        iconBitmap = drawableToSmallBitmap(info.loadIcon(pm))
                     )
                 }
                 .sortedBy { it.label.lowercase() }
@@ -236,7 +240,7 @@ class AppLauncherPresentation(
             }
 
             val iconView = ImageView(ctx).apply {
-                setImageDrawable(entry.icon)
+                setImageBitmap(entry.iconBitmap)
                 scaleType = ImageView.ScaleType.FIT_CENTER
             }
             val labelView = TextView(ctx).apply {
@@ -275,6 +279,15 @@ class AppLauncherPresentation(
     fun dispatchScroll(vScroll: Float) {
         if (!::scrollView.isInitialized) return
         scrollView.smoothScrollBy(0, (-vScroll * 160f).toInt())
+    }
+
+    private fun drawableToSmallBitmap(drawable: Drawable): Bitmap {
+        val size = 72
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(canvas)
+        return bmp
     }
 
     fun cleanup() {

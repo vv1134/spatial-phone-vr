@@ -5,11 +5,12 @@ import android.opengl.GLES20
 object SpatialShaders {
 
     const val PASSTHROUGH_VERT = """
+        uniform mat4 uTexMatrix;
         attribute vec2 aPosition;
         attribute vec2 aTexCoord;
         varying vec2 vTexCoord;
         void main() {
-            vTexCoord = aTexCoord;
+            vTexCoord = (uTexMatrix * vec4(aTexCoord.x, aTexCoord.y, 0.0, 1.0)).xy;
             gl_Position = vec4(aPosition, 0.999, 1.0);
         }
     """
@@ -45,14 +46,19 @@ object SpatialShaders {
         precision mediump float;
         uniform samplerExternalOES uTexture;
         uniform float uAlpha;
+        uniform float uTransparentMode;
         varying vec2 vTexCoord;
         varying vec2 vPanelUv;
         void main() {
             vec4 color = texture2D(uTexture, vTexCoord);
-            // Subtle rounded edge anti-aliasing in UV space
             vec2 dist = min(vPanelUv, 1.0 - vPanelUv);
             float edge = smoothstep(0.0, 0.008, min(dist.x, dist.y));
-            gl_FragColor = vec4(color.rgb, uAlpha * edge);
+            float luma = dot(color.rgb, vec3(0.299, 0.587, 0.114));
+            // In Transparent AR mode, dark UI backgrounds become glassy see-through so the
+            // real camera background remains visible behind text, icons, and video.
+            float glassAlpha = clamp(0.32 + luma * 0.65, 0.28, 0.92);
+            float finalAlpha = mix(uAlpha, glassAlpha, uTransparentMode);
+            gl_FragColor = vec4(color.rgb, finalAlpha * edge);
         }
     """
 

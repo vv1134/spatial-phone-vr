@@ -85,10 +85,10 @@ class SpatialWindowManager(
             id = SpatialWindow.allocateId(),
             title = "Spatial Apps",
             kind = WindowKind.APP_LAUNCHER,
-            surfaceWidthPx = 1080,
-            surfaceHeightPx = 1240,
-            widthMeters = 1.35f,
-            heightMeters = 1.55f,
+            surfaceWidthPx = 900,
+            surfaceHeightPx = 1040,
+            widthMeters = 1.30f,
+            heightMeters = 1.50f,
             curved = false
         )
         launcherWindow = win
