@@ -68,7 +68,7 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
     // Hidden API exemption for DisplayManager / InputManager reflection across Android 9-15
-    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.2")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
 
     testImplementation("junit:junit:4.13.2")
 }
