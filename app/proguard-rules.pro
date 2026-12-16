@@ -1,0 +1,5 @@
+-keep class com.spatialphone.vr.ISpatialShellService { *; }
+-keep class com.spatialphone.vr.shizuku.** { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class com.google.ar.core.** { *; }
+-keep class com.google.mediapipe.** { *; }

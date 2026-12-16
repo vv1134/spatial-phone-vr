@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.SpatialPhoneVR" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="colorPrimary">@color/spatial_accent</item>
+    </style>
+</resources>

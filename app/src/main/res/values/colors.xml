@@ -1,0 +1,5 @@
+<resources>
+    <color name="spatial_bg">#080D18</color>
+    <color name="spatial_accent">#38BDF8</color>
+    <color name="spatial_accent_dark">#0284C7</color>
+</resources>
